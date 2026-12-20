@@ -39,8 +39,52 @@ Nothing is required. To change something, create `~/.claude/cc-autocompact/confi
 | `seven_day_light_pct`, `seven_day_hold_pct` | `90`, `97` | The same for the weekly window. |
 | `usd_per_point` | `null` | USD per point of your plan's usage, to show the weekly saving in points too. |
 | `retry_max_tool_calls` | `3` | A compaction a message cancelled is tried again after the next turn only if that turn made at most this many tool calls (0 to 100). |
+| `reminder_window_share` | `0.4` | The question starts at most at this share of the session's window (0.1 to 0.9). Before 0.7.0 it was fixed at 0.4. |
+| `session_windows` | `{}` | A session's own window by a word of its title, like `{"Docs": 400000}`: the question and the idle wait work on it, while the hard cap and the wrap-up instruction stay on the app's window. With any key set, sessions that match none take `base_window_tokens`, and the question's figures scale up for windows larger than that. The longest matching word wins. |
+| `base_window_tokens` | `500000` | The window of sessions `session_windows` does not name (only when it names some), and the window the token figures are tuned for. |
+| `full_window_sessions` | `[]` | Title words of sessions that keep the app's window whatever `session_windows` says. |
+| `child_window_tokens` | `null` | The window of every session the desktop app started from another one (its metadata has `spawnedFrom`), when no `session_windows` word matches. |
+| `over_window_idle_minutes` | `10` | Past its own window, a session is looked at after this many idle minutes instead of `idle_minutes` (never mid-task: a closed task compacts, an open one is asked once). Only with an own window set. |
+| `wrap_up_share` | same as `hard_cap_share` | From this share of the app's window, the model gets an instruction (not a question) to wrap up at the next natural cut, beside any message but a plugin's and, inside a running turn, after a tool result; once every 3% of the window. It compacts nothing by itself. 0.3 to 1. |
+| `hard_cap_firm` | `false` | At `hard_cap_share`, compact at once at the turn end: no delay, and neither a subagent still running nor a message that is not a person's stops it (a person's message still does). Off by default: it compacts where 0.6.0 would have stopped. |
+| `keep_cancelled` | `true` | A compaction stopped by something that is not a person (another session's message, a task notification, a subagent still running) is kept and runs after a later short turn, with no delay. It only finishes a compaction already decided; `false` drops it, as 0.6.0 did. |
+| `pending_max_tool_calls` | `10` | A kept compaction runs after a turn with at most this many tool calls; a longer turn is new work and drops it (0 to 100). |
+| `pending_minutes` | `60` | A kept compaction is dropped after this long (5 to 1440). It is also dropped after 5 runs, a compaction in between, or a turn that did not end with an answer. |
+| `background_work` | `"wait"` | `"wait"`: a closed task waits while a subagent runs (kept, and run once the work is done). `"compact"`: it compacts anyway. |
 
 If `config.json` isn't valid JSON, the automatic trigger stays off and a toast says why: a typo should never turn on what you had turned off. A key with the wrong type takes its default. `~/.claude` means `CLAUDE_CONFIG_DIR` if you set it.
+
+## Parent and child sessions
+
+What the mod can see, and what it can't:
+
+- **Who sent a message.** Every message carries its origin: a person (`composer`, `bridge`, `sdk`, `channel`, `slack-ping`, `auto-continuation`), another session (`peer`, `peer-send-message`, `coordinator`, `projects-relay`), a background task (`task-notification`), a schedule (`scheduled-trigger`) or a plugin. The mod only ever logs the kind, never the text.
+- **Whether another session started this one.** The engine doesn't say. The desktop app's metadata for the session (the same file the title comes from) has a `spawnedFrom` object when another session started it; the mod reads only whether it is there. In the terminal there is no such file, so `child_window_tokens` does nothing there; use `session_windows`.
+- **Whether a session has children.** Nothing says so. A parent is just a session that gets many messages that are not a person's, which is what the kept compaction handles.
+
+How a compaction goes in a busy session, step by step:
+
+1. The model ends a turn with the marker. If a subagent is still running, the policy waits and the compaction is kept.
+2. Otherwise it is scheduled with the usual 1.5 s delay. A message from you in that time cancels it (the 0.6.0 retry applies). Any other message keeps it.
+3. At the end of the next turn that made at most `pending_max_tool_calls` tool calls and ended with an answer, with no subagent running, the kept compaction is queued with no delay, so it goes before the next message waiting. If a short turn of another session still gets in first, the queued `/compact` runs right after it; if a person's message gets in first, it is skipped.
+4. It is dropped after a long turn, after `pending_minutes`, after 5 runs, or when anything compacts. A new marker starts over.
+
+Near the end of the window, from `wrap_up_share`, the model is told to wrap up at the next natural cut, also in the middle of a long turn. At `hard_cap_share` the turn end compacts with or without the marker, as before; `hard_cap_firm` makes that turn end compact even with subagents running or a message from another session on its way, because the alternative is the app's own compaction a little later, in the middle of the turn.
+
+Settings for a coordinator with a 1M window whose children run on 500k to 600k:
+
+```json
+{
+  "session_windows": { "Coordinator": 1000000, "Web": 600000, "Video": 600000 },
+  "base_window_tokens": 500000,
+  "child_window_tokens": 500000,
+  "reminder_window_share": 0.6,
+  "wrap_up_share": 0.75,
+  "hard_cap_firm": true
+}
+```
+
+The words are examples: use words from your own session titles. The own windows only move the question and the idle wait; the hard window is always the app's (its `autoCompactWindow` for the model in `settings.json`, if set, else the engine's figure).
 
 ## The handoff file
 
@@ -58,11 +102,12 @@ The log, `compactions.jsonl`, gets one JSON line per event, appended, never rewr
 | --- | --- |
 | `decision` | A main-thread turn ended with the marker, or a `/compact-now` wrap-up ended: `reason` is `compact` or why not (`no: under the floor (60k of 100k)`, `no: this session is not in sessions`…). A turn without the marker logs nothing. |
 | `scheduled` | A compaction starts waiting out `delay_ms`, with its `trigger`. |
-| `cancelled` | A message (`origin` says from where: `composer`, `peer`…), a new turn, or a compaction in between stopped it. |
-| `retry` | The retry after a cancellation: `scheduled`, or `not retried: …` (a long turn, an aborted one, expired, compacted meanwhile). |
+| `cancelled` | A message (`origin` says from where: `composer`, `peer`…), a new turn, background work (`work_running`), a turn that got in first (`overtaken`) or a compaction in between stopped it. `kept: true`: it was kept to run later. |
+| `retry` | The retry after a cancellation: `scheduled`, or `not retried: …` (a long turn, an aborted one, expired, compacted meanwhile). Since 0.7.0 also `pending: scheduled` and `pending dropped: …` for a kept compaction. |
 | `refused` | The engine refused to queue `/compact`; `will_retry` says whether the mod tries again in 3 s. |
 | `compacted` | The mod's compaction finished. `trigger` is `task_done` (the marker), `manual` (`/compact-now`), `retry`, `hard_cap` (window nearly full), `idle` or `idle_ask`. |
 | `idle_ask`, `idle_declined` | The idle question went out; its answer did not end with the marker. |
+| `wrap_up` | The wrap-up instruction went out, beside a message or after a tool result. |
 | `pace` | A pacing note went beside a message that did not come from a person (`origin`, `level`, `pct`), or the resume prompt went out. |
 | `context_after` | `context_after` was not known when the `compacted` or `app_compaction` line was written: this line brings it, with the same `compaction_id`. |
 | `app_compaction` | A compaction the mod didn't start: Claude Code's auto-compact (`trigger: "auto"`) or a `/compact` you typed (`"manual"`). |

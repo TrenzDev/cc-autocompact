@@ -2,9 +2,20 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, PromptSubmitInput, Register, TurnCompleteInput } from 'claude-code'
 
 import type { Config, State } from '../types'
-import { breakEvenContext, decide, EMPTY_LEDGER, isPaceTarget, ledgerOnCompaction, ledgerOnRequest, pace, POLICY_DEFAULTS } from './policy'
+import {
+  breakEvenContext,
+  decide,
+  EMPTY_LEDGER,
+  isPaceTarget,
+  isPerson,
+  ledgerOnCompaction,
+  ledgerOnRequest,
+  pace,
+  POLICY_DEFAULTS,
+  sessionWindowFor,
+} from './policy'
 import type { Decision, Limit, PolicyInput, PolicyParams } from './policy'
-import { idleQuestionText, paceText, resumeText, weeklyLine } from './texts'
+import { idleQuestionText, paceText, pendingText, resumeText, weeklyLine, wrapUpText } from './texts'
 
 // Title read from the app's metadata is trusted for 30 min; if it is not found, retry every 2 min
 const TITLE_TTL_MS = 30 * 60_000
@@ -36,8 +47,7 @@ const DELAY_CAP_MS = 60_000
 const INSTRUCTIONS_CAP = 4_000
 const MARKER_CAP = 100
 const SESSIONS_CAP = 50
-// The reminder: in a window under a million tokens, the threshold and the step drop to 40% and 10% of the window
-const REMINDER_THRESHOLD_SHARE = 0.4
+// The reminder: in a small window the step drops to 10% of the window (the threshold share is reminder_window_share)
 const REMINDER_STEP_SHARE = 0.1
 const REMINDER_MIN_STEP = 1000
 // What doesn't bring a message from the user or from another session: no question there
@@ -121,6 +131,20 @@ const INITIAL: State = {
   deferredMsgGen: 0,
   afterOwedApp: false,
   sharedLogWarned: false,
+  pendingOwed: false,
+  pendingAt: 0,
+  pendingTrigger: '',
+  pendingAttempts: 0,
+  pendingNoteOwed: false,
+  scheduledUrgent: false,
+  scheduledIgnoreWork: false,
+  compactUrgent: false,
+  overtakenByPerson: false,
+  overtakeMsgSeen: false,
+  overtakeToolCalls: 0,
+  lastMsgPerson: true,
+  wrapBand: -1,
+  isChild: null,
 }
 
 // With no config.json the mod runs on these values. A key missing from config.json takes its value from here.
@@ -160,9 +184,21 @@ const DEFAULTS: Config = {
   seven_day_light_pct: 90,
   seven_day_hold_pct: 97,
   usd_per_point: null,
+  full_window_sessions: [],
+  base_window_tokens: 500_000,
+  session_windows: {},
+  over_window_idle_minutes: POLICY_DEFAULTS.over_window_idle_ms / 60_000,
+  reminder_window_share: 0.4,
+  child_window_tokens: null,
+  wrap_up_share: POLICY_DEFAULTS.hard_cap_share,
+  hard_cap_firm: false,
+  keep_cancelled: true,
+  pending_max_tool_calls: 10,
+  pending_minutes: 60,
+  background_work: 'wait',
 }
 
-const state = atom({ plugin: 'cc-autocompact', key: 'state' } as const, INITIAL, { shape: 'state-7' })
+const state = atom({ plugin: 'cc-autocompact', key: 'state' } as const, INITIAL, { shape: 'state-8' })
 
 const k = (n: number) => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : `${Math.round(n / 1000)}k`)
 const fold = (s: string) => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase()
@@ -300,6 +336,7 @@ const loadConfig = async ($: EngineInterface): Promise<Loaded> => {
       return /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/.test(name) && name !== 'compact-now' ? s : DEFAULTS.close_skill
     }
     const instructions = str(j.compact_instructions, DEFAULTS.compact_instructions).slice(0, INSTRUCTIONS_CAP)
+    const hardCapShare = range(j.hard_cap_share, DEFAULTS.hard_cap_share, 0.5, 1)
 
     return {
       cfg: {
@@ -330,7 +367,7 @@ const loadConfig = async ($: EngineInterface): Promise<Loaded> => {
         post_compact_tokens: range(j.post_compact_tokens, DEFAULTS.post_compact_tokens, 0, 1_000_000),
         post_compact_cached_tokens: range(j.post_compact_cached_tokens, DEFAULTS.post_compact_cached_tokens, 0, 1_000_000),
         summary_tokens: range(j.summary_tokens, DEFAULTS.summary_tokens, 0, 200_000),
-        hard_cap_share: range(j.hard_cap_share, DEFAULTS.hard_cap_share, 0.5, 1),
+        hard_cap_share: hardCapShare,
         idle_minutes: range(j.idle_minutes, DEFAULTS.idle_minutes, 1, 24 * 60),
         idle_mode: idleMode,
         idle_min_tokens: range(j.idle_min_tokens, DEFAULTS.idle_min_tokens, 0, 10_000_000),
@@ -341,6 +378,30 @@ const loadConfig = async ($: EngineInterface): Promise<Loaded> => {
         seven_day_light_pct: range(j.seven_day_light_pct, DEFAULTS.seven_day_light_pct, 0, 200),
         seven_day_hold_pct: range(j.seven_day_hold_pct, DEFAULTS.seven_day_hold_pct, 0, 200),
         usd_per_point: typeof j.usd_per_point === 'number' && Number.isFinite(j.usd_per_point) && j.usd_per_point > 0 ? j.usd_per_point : null,
+        full_window_sessions: Array.isArray(j.full_window_sessions)
+          ? j.full_window_sessions
+              .filter((s: unknown) => typeof s === 'string' && s.length <= 200 && !CONTROL.test(s))
+              .slice(0, SESSIONS_CAP)
+          : DEFAULTS.full_window_sessions,
+        base_window_tokens: range(j.base_window_tokens, DEFAULTS.base_window_tokens, 100_000, 10_000_000),
+        session_windows: Object.fromEntries(
+          Object.entries(j.session_windows !== null && typeof j.session_windows === 'object' && !Array.isArray(j.session_windows) ? j.session_windows : {})
+            .filter(([n, v]) => n.length <= 200 && !CONTROL.test(n) && typeof v === 'number' && Number.isFinite(v) && v >= 100_000 && v <= 10_000_000)
+            .slice(0, SESSIONS_CAP),
+        ) as Record<string, number>,
+        over_window_idle_minutes: range(j.over_window_idle_minutes, DEFAULTS.over_window_idle_minutes, 1, 24 * 60),
+        reminder_window_share: range(j.reminder_window_share, DEFAULTS.reminder_window_share, 0.1, 0.9),
+        child_window_tokens:
+          typeof j.child_window_tokens === 'number' && Number.isFinite(j.child_window_tokens)
+            ? Math.min(10_000_000, Math.max(100_000, j.child_window_tokens))
+            : DEFAULTS.child_window_tokens,
+        // Unset, it follows hard_cap_share: the instruction then goes out where the turn end would compact anyway
+        wrap_up_share: range(j.wrap_up_share, hardCapShare, 0.3, 1),
+        hard_cap_firm: bool(j.hard_cap_firm, DEFAULTS.hard_cap_firm),
+        keep_cancelled: bool(j.keep_cancelled, DEFAULTS.keep_cancelled),
+        pending_max_tool_calls: Math.floor(range(j.pending_max_tool_calls, DEFAULTS.pending_max_tool_calls, 0, 100)),
+        pending_minutes: range(j.pending_minutes, DEFAULTS.pending_minutes, 5, 24 * 60),
+        background_work: j.background_work === 'compact' ? 'compact' : 'wait',
       },
       problem: '',
     }
@@ -417,13 +478,15 @@ const appSessionsDir = async ($: EngineInterface, cfg: Config): Promise<string> 
 }
 
 // The desktop app keeps each session's title in its own metadata (local_*.json, field "title"),
-// matched by cliSessionId. Newest files first, until ours turns up.
-const findTitle = async (
+// matched by cliSessionId. Newest files first, until ours turns up. The same file says whether another
+// session started this one: a "spawnedFrom" object (start_session). Only its presence is read, never its fields.
+type Meta = { title: string; isChild: boolean }
+const findMeta = async (
   dir: string,
   sid: string,
   readFile: (path: string) => Promise<string>,
   listDir: ListDir,
-): Promise<string | null> => {
+): Promise<Meta | null> => {
   const files: { path: string; m: number }[] = []
   for (const account of await listDir(dir)) {
     if (account.kind !== 'dir') continue
@@ -443,7 +506,10 @@ const findTitle = async (
       const txt = await readFile(f.path)
       if (!txt.includes(sid)) continue
       const j = JSON.parse(txt)
-      if (j.cliSessionId === sid && typeof j.title === 'string') return j.title
+      if (j.cliSessionId === sid && typeof j.title === 'string') {
+        const from = j.spawnedFrom
+        return { title: j.title, isChild: from !== null && typeof from === 'object' && !Array.isArray(from) }
+      }
     } catch {}
   }
 
@@ -476,9 +542,11 @@ const debugLog = async ($: EngineInterface, cfg: Config, data: Record<string, un
   if (toast !== undefined) $.ui.toast(toast, { timeoutMs: 9000 })
   try {
     const time = new Date(await $.clock.now()).toISOString()
+    // Sessions share this file: each line says whose it is
+    const sessionId = await $.session.id().catch(() => '')
     await appendLine(
       `${(await pathsOf($)).data}/${DEBUG_LOG}`,
-      JSON.stringify({ time, ...data }),
+      JSON.stringify({ time, session_id: sessionId, ...data }),
       p => $.fs.exists(p),
       p => $.fs.read(p),
       (p, text) => $.fs.write(p, text),
@@ -499,9 +567,11 @@ const readTitle = async ($: EngineInterface, cfg: Config, now: number): Promise<
     return s.title
   }
   const sid = await $.session.id()
-  const found = await findTitle(dir, sid, p => $.fs.read(p), p => $.fs.list(p)).catch(() => null)
+  const meta = await findMeta(dir, sid, p => $.fs.read(p), p => $.fs.list(p)).catch(() => null)
+  const found = meta?.title ?? null
   await update($, state, x => ({
     ...x,
+    isChild: meta !== null ? meta.isChild : x.isChild,
     title: found ?? x.title,
     titleAt: found !== null ? now : x.titleAt,
     titleTriedAt: now,
@@ -525,6 +595,7 @@ type LogEvent =
   | 'context_after'
   | 'idle_ask'
   | 'idle_declined'
+  | 'wrap_up'
   | 'pace'
   | 'resume_skipped'
   | 'error'
@@ -663,12 +734,16 @@ const closeCompaction = async (
 
     return mine
       ? {
-          ...s,
+          ...clearPending(s),
           compacting: false,
+          compactUrgent: false,
           scheduled: false,
+          scheduledUrgent: false,
+          scheduledIgnoreWork: false,
           scheduledTrigger: '',
           justCompacted: true,
           remindedBand: -1,
+          wrapBand: -1,
           cancelOwed: false,
           retryOwed: false,
           compactTokensAfter: null,
@@ -703,8 +778,11 @@ const queueCompact = async ($: EngineInterface, gen: number, trigger: string, at
   const { cfg } = await loadConfig($)
   try {
     const s = await read($, state)
-    // A message or a turn during the delay cancels it
-    if (s.gen !== gen || s.inTurn || s.justCompacted || s.compacting) {
+    // A message or a turn during the delay cancels it. An urgent one is only stopped by a person (who clears
+    // "scheduled"), or by a compaction that already happened or is on its way.
+    const urgent = s.scheduledUrgent
+    const stale = urgent ? !s.scheduled || s.justCompacted || s.compacting : s.gen !== gen || s.inTurn || s.justCompacted || s.compacting
+    if (stale) {
       const now = await $.clock.now()
       await update($, state, x => {
         const owed = x.scheduled && !s.justCompacted && !s.compacting
@@ -712,6 +790,8 @@ const queueCompact = async ($: EngineInterface, gen: number, trigger: string, at
         return {
           ...x,
           scheduled: false,
+          scheduledUrgent: false,
+          scheduledIgnoreWork: false,
           scheduledTrigger: x.compacting ? x.scheduledTrigger : '',
           // If a turn cancelled it rather than a message, nobody has told the model yet: it goes with the next message
           cancelOwed: x.cancelOwed || owed,
@@ -720,7 +800,7 @@ const queueCompact = async ($: EngineInterface, gen: number, trigger: string, at
           retryAt: x.retryOwed ? x.retryAt : owed && trigger !== 'retry' ? now : x.retryAt,
         }
       })
-      $.ui.toast('Compaction cancelled: there is new activity')
+      $.ui.toast(urgent ? 'Compaction cancelled' : 'Compaction cancelled: there is new activity')
       // A message or a new turn already logged its own cancellation
       if (s.scheduled) await logEvent($, cfg, 'cancelled', { reason: cancelReason(s, gen), context_before: await tokensNow($), trigger, attempt })
       await debugLog($, cfg, {
@@ -746,13 +826,25 @@ const queueCompact = async ($: EngineInterface, gen: number, trigger: string, at
       compactTrigger: trigger,
       compactionId: id,
       compactTokensAfter: null,
-      compactOvertaken: false,
+      compactUrgent: urgent,
+      // An urgent /compact queued while a turn runs goes after that turn: that turn counts as one that got in first
+      compactOvertaken: urgent && s.inTurn,
+      overtakenByPerson: urgent && s.inTurn ? s.lastMsgPerson : false,
+      overtakeMsgSeen: urgent && s.inTurn,
+      overtakeToolCalls: 0,
     }))
-    // Background work that started during the delay: a compaction now could lose its result
-    if (await workRunningNow($)) {
-      await update($, state, x => ({ ...x, compacting: false, scheduled: false, scheduledTrigger: '' }))
-      $.ui.toast('Compaction cancelled: background work is still running')
-      await logEvent($, cfg, 'cancelled', { reason: 'work_running', context_before: before, trigger, attempt })
+    // Background work still running: a compaction now could lose its result. Since 0.7.0 the compaction is kept
+    // pending (keep_cancelled) and runs after a later short turn; the window nearly full with hard_cap_firm, or
+    // background_work "compact", goes ahead.
+    if (!s.scheduledIgnoreWork && cfg.background_work !== 'compact' && (await workRunningNow($))) {
+      const keep = cfg.keep_cancelled && trigger !== 'retry' && s.pendingAttempts < PENDING_MAX_ATTEMPTS
+      await update($, state, x => {
+        const y = { ...x, compacting: false, scheduled: false, scheduledTrigger: '', scheduledUrgent: false, scheduledIgnoreWork: false, compactUrgent: false }
+
+        return keep ? keepPending(y, trigger, now) : y
+      })
+      $.ui.toast(keep ? 'Compaction postponed: background work is still running' : 'Compaction cancelled: background work is still running')
+      await logEvent($, cfg, 'cancelled', { reason: 'work_running', context_before: before, trigger, attempt, kept: keep })
 
       return
     }
@@ -790,20 +882,57 @@ const queueCompact = async ($: EngineInterface, gen: number, trigger: string, at
   }
 }
 
-// Schedules a compaction: it waits out delay_ms, and any message or turn in that time cancels it
-const schedule = async ($: EngineInterface, cfg: Config, gen: number, trigger: string, tokens: number, reason: string, now: number) => {
+// Schedules a compaction: it waits out delay_ms, and any message or turn in that time cancels it.
+// An urgent one (a kept compaction run again, or the window nearly full with hard_cap_firm) has no delay, so
+// /compact is queued before whatever message is on its way, and only a person's message stops it.
+// ignoreWork: it goes ahead with background work still running.
+type ScheduleOpts = { urgent?: boolean; ignoreWork?: boolean }
+const schedule = async (
+  $: EngineInterface,
+  cfg: Config,
+  gen: number,
+  trigger: string,
+  tokens: number,
+  reason: string,
+  now: number,
+  opts: ScheduleOpts = {},
+) => {
+  const urgent = opts.urgent === true
   await update($, state, s => ({
     ...s,
     scheduled: true,
     scheduledAt: now,
     scheduledTrigger: trigger,
+    scheduledUrgent: urgent,
+    scheduledIgnoreWork: opts.ignoreWork === true,
     // A retry leaves the note pending: if a message cancels the retry too, the model still hears of it
     cancelOwed: trigger === 'retry' ? s.cancelOwed : false,
     retryOwed: false,
+    pendingOwed: false,
   }))
-  await logEvent($, cfg, 'scheduled', { reason, context_before: tokens, trigger, delay_ms: cfg.delay_ms })
-  $.clock.after(cfg.delay_ms, () => void queueCompact($, gen, trigger, 1))
+  const delay = urgent ? 0 : cfg.delay_ms
+  await logEvent($, cfg, 'scheduled', { reason, context_before: tokens, trigger, delay_ms: delay, ...(urgent && { urgent: true }) })
+  $.clock.after(delay, () => void queueCompact($, gen, trigger, 1))
 }
+
+// A compaction stopped by something that was not a person is kept pending (keep_cancelled). The first time sets
+// the clock pending_minutes runs on; running it again and being stopped again keeps that clock and counts.
+const PENDING_MAX_ATTEMPTS = 5
+const keepPending = (x: State, trigger: string, now: number): State => {
+  const chain = x.pendingOwed || x.pendingAttempts > 0
+
+  return {
+    ...x,
+    pendingOwed: true,
+    pendingAt: chain ? x.pendingAt : now,
+    pendingTrigger: chain && x.pendingTrigger !== '' ? x.pendingTrigger : trigger === 'retry' ? 'task_done' : trigger,
+    pendingNoteOwed: true,
+    // The model hears of it through the pending note, not the "cancelled" one, and no retry is owed on top
+    cancelOwed: false,
+    retryOwed: false,
+  }
+}
+const clearPending = (x: State): State => ({ ...x, pendingOwed: false, pendingAt: 0, pendingTrigger: '', pendingAttempts: 0, pendingNoteOwed: false })
 
 // ─── The policy ──────────────────────────────────────────────────────────────────────────────────────────
 // Whether to compact is decided by decide() in policy.ts, a pure function of the moment's figures: what compacting
@@ -823,6 +952,7 @@ const policyParamsOf = (cfg: Config): PolicyParams => ({
   idle_ms: cfg.idle_minutes * 60_000,
   idle_mode: cfg.idle_mode,
   idle_any_min_tokens: cfg.idle_min_tokens,
+  over_window_idle_ms: cfg.over_window_idle_minutes * 60_000,
 })
 
 // How long the main conversation's cache lives: 1 h on a subscription (main_cache_ttl_minutes), 5 min once the
@@ -845,13 +975,54 @@ const keepLimits = async ($: EngineInterface, limits: readonly { kind: string; p
   await update($, state, s => ({ ...s, fiveHour: windowOf(limits, 'five_hour'), sevenDay: windowOf(limits, 'seven_day') }))
 }
 
+// The windows this session runs on. `hard` is what the app enforces: the engine reports its own (1M), but the app
+// compacts at the model's autoCompactWindow in settings.json (modelSettings), and mid-task. `soft` is this
+// session's own target: session_windows (a word of its title), or base_window_tokens for the rest, never above
+// `hard`. Past the soft window the mod only asks, and compacts a closed task or a session left idle; the hard
+// window is the last resort. Sessions named in full_window_sessions keep the engine's window for both.
+// Anything unreadable leaves the engine's figure, as before.
+const windowsOf = async ($: EngineInterface, raw: number | null | undefined): Promise<{ soft: number; hard: number }> => {
+  const w = typeof raw === 'number' && raw > 0 ? raw : 0
+  try {
+    const { cfg } = await loadConfig($)
+    const hasMap = Object.keys(cfg.session_windows).length > 0
+    const childWindow = cfg.child_window_tokens
+    const title = cfg.full_window_sessions.length > 0 || hasMap || childWindow !== null ? await readTitle($, cfg, await $.clock.now()) : null
+    if (title !== null && cfg.full_window_sessions.some(n => fold(title).includes(fold(n)))) return { soft: w, hard: w }
+    let hard = w
+    const s = await read($, state)
+    const model = s.lastModel
+    if (model !== '') {
+      const text = await $.fs.read(`${(await pathsOf($)).claude}/settings.json`).catch(() => '')
+      if (text !== '') {
+        const j = JSON.parse(text.replace(/^\uFEFF/, '')) as { modelSettings?: Record<string, { autoCompactWindow?: unknown } | undefined> }
+        const ms = j.modelSettings ?? {}
+        const id = Object.keys(ms).sort((a, b) => b.length - a.length).find(x => model.includes(x))
+        const acw = id === undefined ? undefined : ms[id]?.autoCompactWindow
+        if (typeof acw === 'number' && acw > 0) hard = w > 0 ? Math.min(w, acw) : acw
+      }
+    }
+    // A title key wins; else a session another session started takes child_window_tokens; else base_window_tokens
+    // when session_windows is set. With neither, the old behaviour stands: the app's window is the only one.
+    const keyed = hasMap ? sessionWindowFor(title, cfg.session_windows, -1) : -1
+    const own = keyed > 0 ? keyed : childWindow !== null && s.isChild === true ? childWindow : hasMap ? cfg.base_window_tokens : -1
+    if (own <= 0) return { soft: hard, hard }
+
+    return { soft: hard > 0 ? Math.min(own, hard) : own, hard }
+  } catch {
+    return { soft: w, hard: w }
+  }
+}
+
 // The engine's figures now: context, window and rate limits (the readings are also kept in state)
 const readUsage = async ($: EngineInterface) => {
   const u = await $.session.usage()
   await keepLimits($, u.rateLimits)
   const s = await read($, state)
 
-  return { tokens: u.context.tokens ?? null, window: u.context.window, fiveHour: s.fiveHour, sevenDay: s.sevenDay }
+  const w = await windowsOf($, u.context.window)
+
+  return { tokens: u.context.tokens ?? null, window: w.soft, hardWindow: w.hard, fiveHour: s.fiveHour, sevenDay: s.sevenDay }
 }
 
 // A subagent or teammate still running, so a compaction could lose its result. $.agent.list() is the only view the
@@ -880,6 +1051,7 @@ const policyInputOf = async (
     now,
     contextTokens: o.tokens !== undefined ? o.tokens : u.tokens,
     windowTokens: u.window,
+    hardWindowTokens: u.hardWindow,
     lastCallAt: s.lastCallAt,
     taskClosed: o.taskClosed,
     turnRunning: s.inTurn,
@@ -889,7 +1061,7 @@ const policyInputOf = async (
     sevenDay: u.sevenDay,
     trigger: o.trigger,
     ...(model !== undefined && { model }),
-    workRunning: await workRunningNow($),
+    workRunning: cfg.background_work === 'compact' ? false : await workRunningNow($),
     askedSinceLastTurn: s.idleAsked,
     lastCompactAfter: s.lastCompactAfter,
   }
@@ -967,7 +1139,11 @@ const askIdle = async ($: EngineInterface, cfg: Config, tokens: number, idleMs: 
 const armIdle = async ($: EngineInterface, cfg: Config) => {
   if (!cfg.enabled || cfg.idle_mode === 'off') return
   const gen = (await read($, state)).gen
-  $.clock.after(cfg.idle_minutes * 60_000, () => void policyCheck($, gen, 'idle'))
+  // Past this session's own window the wait is shorter (decide() applies the same figure)
+  const u = await readUsage($).catch(() => null)
+  const over = u !== null && u.tokens !== null && u.window > 0 && u.hardWindow > u.window && u.tokens >= u.window
+  const minutes = over ? Math.min(cfg.idle_minutes, cfg.over_window_idle_minutes) : cfg.idle_minutes
+  $.clock.after(minutes * 60_000, () => void policyCheck($, gen, 'idle'))
 }
 
 // ─── Pacing near the usage limits ────────────────────────────────────────────────────────────────────────
@@ -1050,9 +1226,22 @@ const weekOf = (now: number): string => {
 const bumpWeekly = async ($: EngineInterface, d: { saved?: number; spent?: number; compactions?: number; failed?: number }) => {
   const now = await $.clock.now()
   const week = weekOf(now)
+  const sid = (await $.session.id().catch(() => '')).replace(/[^A-Za-z0-9._-]/g, '_') || 'nosession'
+  const file = `${(await pathsOf($)).data}/${SAVINGS_DIR}/${week}/${sid}.json`
+  // After a reload the state may not carry this week: start from this session's file, never from zero
+  let seed = { saved: 0, spent: 0, compactions: 0, failed: 0 }
+  if ((await read($, state)).weekly.week !== week) {
+    try {
+      const j = JSON.parse(await $.fs.read(file)) as Record<string, unknown>
+      const n = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0)
+      seed = { saved: n(j.saved), spent: n(j.spent), compactions: n(j.compactions), failed: n(j.failed) }
+    } catch {
+      // no file yet this week
+    }
+  }
   let w = INITIAL.weekly
   await update($, state, s => {
-    const base = s.weekly.week === week ? s.weekly : { week, saved: 0, spent: 0, compactions: 0, failed: 0 }
+    const base = s.weekly.week === week ? s.weekly : { week, ...seed }
     w = {
       week,
       saved: base.saved + (d.saved ?? 0),
@@ -1063,9 +1252,8 @@ const bumpWeekly = async ($: EngineInterface, d: { saved?: number; spent?: numbe
 
     return { ...s, weekly: w }
   })
-  const sid = (await $.session.id().catch(() => '')).replace(/[^A-Za-z0-9._-]/g, '_') || 'nosession'
   const { saved, spent, compactions, failed } = w
-  await $.fs.write(`${(await pathsOf($)).data}/${SAVINGS_DIR}/${week}/${sid}.json`, JSON.stringify({ saved, spent, compactions, failed }))
+  await $.fs.write(file, JSON.stringify({ saved, spent, compactions, failed }))
 }
 
 // A compaction from `before` to `after` (the mod's or the app's): its cost is charged once, and later requests save
@@ -1081,10 +1269,10 @@ const recordCompaction = async ($: EngineInterface, cfg: Config, before: number,
 }
 
 // A main-thread request: what the last compaction saved on it (more if the cache had expired since the one before)
-const recordRequest = async ($: EngineInterface, model: string | undefined, cold: boolean) => {
+const recordRequest = async ($: EngineInterface, model: string | undefined, cold: boolean, n = 1) => {
   let saved = 0
   await update($, state, s => {
-    const l = ledgerOnRequest(s.ledger, model, cold)
+    const l = ledgerOnRequest(s.ledger, model, cold, n)
     saved = l.saved - s.ledger.saved
 
     return { ...s, ledger: l }
@@ -1171,6 +1359,48 @@ const maybeRetry = async ($: EngineInterface, e: TurnCompleteInput, cfg: Config,
   return 'retry'
 }
 
+// The window nearly full, as the turn end and the policy see it (hard_cap_share of the app's window)
+const atHardCap = (tokens: number, hardWindow: number, cfg: Config) => tokens >= cfg.hard_cap_share * (hardWindow > 0 ? hardWindow : 1_000_000)
+
+// A kept compaction (keep_cancelled), at the end of a later main-thread turn. Nobody wrote since it was kept, or it
+// would have become an ordinary retry. It runs, with no delay, if this turn ended with an answer and stayed short
+// (pending_max_tool_calls): a short turn is a reply to the message that stopped it, not new work. It waits while
+// background work runs, and is dropped after pending_minutes, after PENDING_MAX_ATTEMPTS runs, or after a long turn.
+const maybePending = async ($: EngineInterface, e: TurnCompleteInput, cfg: Config, s: State, now: number, tokens: number): Promise<string> => {
+  const drop = async (why: string) => {
+    await update($, state, x => clearPending(x))
+    await logEvent($, cfg, 'retry', { reason: `pending dropped: ${why}`, context_before: tokens, tool_calls: s.turnToolCalls, trigger: s.pendingTrigger })
+
+    return `no: ${why}`
+  }
+  if (now - s.pendingAt > cfg.pending_minutes * 60_000) return drop('pending expired')
+  if (e.reason !== 'answer') return drop(`turn ended with reason ${e.reason}`)
+  if (!cfg.enabled) return drop('enabled is false in config.json')
+  if (s.justCompacted) return drop('compacted meanwhile')
+  if (s.compacting || (s.scheduled && now - s.scheduledAt <= COMPACT_TIMEOUT_MS)) return 'no: a compaction is already in progress'
+  if (s.turnToolCalls > cfg.pending_max_tool_calls) return drop(`new work (${s.turnToolCalls} tool calls)`)
+  if (s.pendingAttempts >= PENDING_MAX_ATTEMPTS) return drop(`tried ${s.pendingAttempts} times`)
+  if (!(await sessionAllowed($, cfg))) return drop('this session is not in sessions')
+  const closed = s.pendingTrigger !== 'hard_cap'
+  const input = await policyInputOf($, cfg, s, now, { taskClosed: closed, trigger: 'turn_end', model: e.usage?.model, tokens })
+  const d = decide(input, policyParamsOf(cfg))
+  if (d.action === 'wait') return `no: pending (${d.reason})`
+  if (d.action !== 'compact') return drop(`policy: ${d.reason}`)
+  const cap = atHardCap(tokens, input.hardWindowTokens ?? input.windowTokens, cfg)
+  await update($, state, x => ({ ...x, pendingAttempts: x.pendingAttempts + 1 }))
+  await logEvent($, cfg, 'retry', {
+    reason: 'pending: scheduled',
+    context_before: tokens,
+    tool_calls: s.turnToolCalls,
+    trigger: s.pendingTrigger,
+    attempt: s.pendingAttempts + 1,
+  })
+  await schedule($, cfg, s.gen, s.pendingTrigger || 'task_done', tokens, d.reason, now, { urgent: true, ignoreWork: cfg.hard_cap_firm && cap })
+  $.ui.toast(`Compacting now (${k(tokens)}): the compaction that was kept`)
+
+  return 'pending'
+}
+
 // Decides what to do when a main-thread turn ends; returns the decision in words.
 // Every decision that involved the marker, a wrap-up, a retry or the window nearly full leaves one "decision" line.
 const onTurnEnd = async (
@@ -1214,6 +1444,11 @@ const onTurnEnd = async (
   }))
 
   if (!hasMarker && !wrapping) {
+    // A compaction something other than a person stopped, kept pending: run it now if this turn stayed short
+    if (s0.pendingOwed) {
+      const r = await maybePending($, e, cfg, await read($, state), now, await readTokens())
+      if (r === 'pending' || r.startsWith('no: pending')) return r
+    }
     // A compaction a message cancelled may be owed a retry
     if (s0.retryOwed) {
       const r = await maybeRetry($, e, cfg, await read($, state), now, await readTokens())
@@ -1244,7 +1479,7 @@ const hardCapCheck = async (
 ): Promise<string> => {
   const tokens = await readTokens()
   const u = await readUsage($)
-  if (tokens < cfg.hard_cap_share * (u.window > 0 ? u.window : 1_000_000)) return plainEnd
+  if (!atHardCap(tokens, u.hardWindow, cfg)) return plainEnd
   const s1 = await read($, state)
   const input = await policyInputOf($, cfg, s1, now, { taskClosed: false, trigger: 'turn_end', model: e.usage?.model, tokens })
   const d = decide(input, policyParamsOf(cfg))
@@ -1256,8 +1491,10 @@ const hardCapCheck = async (
   if (!(await sessionAllowed($, cfg))) return 'no: this session is not in sessions'
   if (s1.compacting || (s1.scheduled && now - s1.scheduledAt <= COMPACT_TIMEOUT_MS)) return 'no: a compaction is already in progress'
   await logDecision($, cfg, d, 'hard_cap', tokens)
-  await schedule($, cfg, s1.gen, 'hard_cap', tokens, d.reason, now)
-  $.ui.toast(`The window is nearly full (${k(tokens)}): compacting in a moment`)
+  // hard_cap_firm: no delay, and neither background work nor a message that is not a person's stops it. The app
+  // would otherwise compact on its own a little later, mid-turn and blind.
+  await schedule($, cfg, s1.gen, 'hard_cap', tokens, d.reason, now, { urgent: cfg.hard_cap_firm, ignoreWork: cfg.hard_cap_firm })
+  $.ui.toast(`The window is nearly full (${k(tokens)}): compacting ${cfg.hard_cap_firm ? 'now' : 'in a moment'}`)
 
   return 'compact'
 }
@@ -1280,8 +1517,8 @@ const markerDecision = async (
 
     return `no: ${why}`
   }
-  // The marker supersedes any retry still owed: this turn decides on its own
-  if (s0.retryOwed) await update($, state, s => ({ ...s, retryOwed: false }))
+  // The marker supersedes any retry or kept compaction still owed: this turn decides on its own
+  if (s0.retryOwed || s0.pendingOwed || s0.pendingAttempts > 0) await update($, state, s => ({ ...clearPending(s), retryOwed: false }))
 
   // A wrap-up just ended with the marker: the handoff is safe on disk, so the mod keeps its own copy now.
   // That copy, and never the file in the project, is what goes back after a compaction or a /clear.
@@ -1334,6 +1571,11 @@ const markerDecision = async (
   await debugLog($, cfg, { event: 'policy', action: d.action, reason: d.reason, recheckInMs: d.recheckInMs ?? null, input })
   if (d.action === 'wait' && d.recheckInMs !== undefined) {
     armRecheck($, s1.gen, d.recheckInMs, 'turn_end')
+    // Background work still running: the closed task is kept, so the next short turn end (a subagent's
+    // notification, another session's message) runs it once the work is done, whatever gen says by then
+    if (d.reason === 'background work still running' && cfg.keep_cancelled && trigger !== 'manual') {
+      await update($, state, x => keepPending(x, trigger, now))
+    }
 
     return no(d.reason, d)
   }
@@ -1352,8 +1594,9 @@ const markerDecision = async (
   if (s1.scheduled && now - s1.scheduledAt <= COMPACT_TIMEOUT_MS) return no('a compaction is already scheduled', d)
 
   await logDecision($, cfg, d, trigger, tokens)
-  await schedule($, cfg, s1.gen, trigger, tokens, d.reason, now)
-  $.ui.toast(`Task wrapped up at ${k(tokens)}: compacting in a moment`)
+  const firm = cfg.hard_cap_firm && atHardCap(tokens, input.hardWindowTokens ?? input.windowTokens, cfg)
+  await schedule($, cfg, s1.gen, trigger, tokens, d.reason, now, { urgent: firm, ignoreWork: firm })
+  $.ui.toast(`Task wrapped up at ${k(tokens)}: compacting ${firm ? 'now' : 'in a moment'}`)
 
   return 'compact'
 }
@@ -1512,7 +1755,7 @@ const markerWords = (cfg: Config) =>
 const questionText = (tokens: number, cfg: Config) =>
   `[cc-autocompact] Context is at ${k(tokens)}. This is a question, not an order: is the task closed, and does what comes next not need this context?\n` +
   'If yes: answer this message if it is short; if it asks for something long and comes from the user, leave it as the next step and say you will need a nudge after compacting. ' +
-  "If it comes from another session, don't compact yet: that session doesn't see your reply and nobody would give you the nudge, so do what it asks and wrap up when that is done. " +
+  'If it comes from another session or a background task: do what it asks and reply to whoever waits for an answer; if after that nothing of yours is left half-done, wrap up in the same turn. ' +
   'If another session is waiting for a reply, send it before you wrap up. ' +
   `Wrap up (the wrap-up skill, unless your instructions name another) and end with ${markerWords(cfg)}.\n` +
   "If no (a task in progress, a long document, a batch, the user iterating), or you aren't sure: carry on and don't mention this. Using the whole context window is fine when the task needs it."
@@ -1526,8 +1769,13 @@ const cancelText = (tokens: number, cfg: Config) =>
 // Never under the floor: the marker wouldn't compact there.
 const bandOf = (tokens: number, window: number, cfg: Config): number => {
   const w = window > 0 ? window : Number.POSITIVE_INFINITY
-  const threshold = Math.max(cfg.min_context_tokens, Math.min(cfg.reminder_tokens, w * REMINDER_THRESHOLD_SHARE))
-  const step = Math.max(REMINDER_MIN_STEP, Math.min(cfg.reminder_every_tokens, w * REMINDER_STEP_SHARE))
+  // With session_windows set, the figures are tuned for base_window_tokens and a larger window scales them up.
+  // Without it, as before 0.7.0: no scaling.
+  const scaled = Object.keys(cfg.session_windows).length > 0 && Number.isFinite(w)
+  const scale = scaled ? Math.max(1, w / cfg.base_window_tokens) : 1
+  const floor = scaled ? Math.min(cfg.min_context_tokens * scale, 0.5 * w) : cfg.min_context_tokens
+  const threshold = Math.max(floor, Math.min(cfg.reminder_tokens * scale, w * cfg.reminder_window_share))
+  const step = Math.max(REMINDER_MIN_STEP, Math.min(cfg.reminder_every_tokens * scale, w * REMINDER_STEP_SHARE))
 
   return tokens < threshold ? -1 : Math.floor((tokens - threshold) / step)
 }
@@ -1542,41 +1790,84 @@ const sessionAllowed = async ($: EngineInterface, cfg: Config): Promise<boolean>
   return cfg.sessions.some(name => t.includes(fold(name)))
 }
 
-type Note = { text: string; kind: 'question' | 'cancelled'; tokens: number; band: number }
+type Note = { text: string; kind: 'question' | 'cancelled' | 'pending' | 'wrap'; tokens: number; band: number; wrapBand: number }
 
 // What goes with a message coming in, if anything. The state is written once the message has really entered.
-const noteForMessage = async ($: EngineInterface, e: PromptSubmitInput, s: State): Promise<Note | null> => {
+const noteForMessage = async ($: EngineInterface, e: PromptSubmitInput, s: State): Promise<Note | null> => reminderNote($, e, s)
+
+// The band of the wrap-up instruction: -1 under wrap_up_share of the hard window, then one more every 3% of it
+const WRAP_STEP_SHARE = 0.03
+const wrapBandOf = (tokens: number, hardWindow: number, cfg: Config): number => {
+  if (hardWindow <= 0) return -1
+  const threshold = cfg.wrap_up_share * hardWindow
+
+  return tokens < threshold ? -1 : Math.floor((tokens - threshold) / (WRAP_STEP_SHARE * hardWindow))
+}
+
+const reminderNote = async ($: EngineInterface, e: PromptSubmitInput, s: State): Promise<Note | null> => {
   const { cfg } = await loadConfig($)
   // With the automatic trigger off the marker would do nothing, so there is nothing to ask
   if (!cfg.reminder || !cfg.enabled || s.compacting) return null
   const { tokens, window } = (await $.session.usage()).context
   if (tokens === undefined) {
     // A new or just compacted session (by anyone): there is no figure until the next response, and it all starts again
-    await update($, state, x => ({ ...x, remindedBand: -1, cancelOwed: false }))
+    await update($, state, x => ({ ...x, remindedBand: -1, wrapBand: -1, cancelOwed: false }))
 
     return null
   }
-  const band = bandOf(tokens, window, cfg)
+  const w = await windowsOf($, window)
+  const band = bandOf(tokens, w.soft, cfg)
+  const wband = wrapBandOf(tokens, w.hard, cfg)
   // The context went down (a compaction that leaves a lot, say): crossing again asks again
-  if (band < s.remindedBand) await update($, state, x => ({ ...x, remindedBand: band }))
+  if (band < s.remindedBand || wband < s.wrapBand) {
+    await update($, state, x => ({ ...x, remindedBand: Math.min(x.remindedBand, band), wrapBand: Math.min(x.wrapBand, wband) }))
+  }
   // A command carries no note: what is owed waits for the next message
   if (e.command !== undefined) return null
+  const base = { tokens, band, wrapBand: -1 }
   if (s.cancelOwed) {
     // Not for a background task, a plugin or a schedule: the note waits for a real message
     if (NO_QUESTION.includes(e.origin.kind)) return null
     if (!(await sessionAllowed($, cfg))) return null
 
-    return { text: cancelText(tokens, cfg), kind: 'cancelled', tokens, band }
+    return { ...base, text: cancelText(tokens, cfg), kind: 'cancelled' }
+  }
+  // A kept compaction: said once, beside any message but a plugin's (a notification is often what stopped it)
+  if (s.pendingNoteOwed && s.pendingOwed && e.origin.kind !== 'plugin') {
+    return { ...base, text: pendingText(tokens, cfg.pending_max_tool_calls), kind: 'pending' }
+  }
+  // A wrap-up already running with /compact-now needs neither the question nor the instruction
+  if (s.phase === 'wrapping' && (await $.clock.now()) - s.wrapStartedAt <= WRAP_TIMEOUT_MS) return null
+  // Near the hard window: the instruction, beside any message but a plugin's, even inside a running turn
+  if (wband >= 0 && wband > s.wrapBand && e.origin.kind !== 'plugin') {
+    if (!(await sessionAllowed($, cfg))) return null
+
+    return { ...base, wrapBand: wband, text: wrapUpText(tokens, w.hard, markerWords(cfg)), kind: 'wrap' }
   }
   if (band <= s.remindedBand) return null
   // With a turn running (the main thread's, or a subagent's, which brings its turnId) the task isn't closed:
   // the band stays pending for the next message between turns
   if (e.turnId !== undefined || s.inTurn || NO_QUESTION.includes(e.origin.kind)) return null
-  // A wrap-up already running with /compact-now doesn't need the question
+  if (!(await sessionAllowed($, cfg))) return null
+
+  return { ...base, text: questionText(tokens, cfg), kind: 'question' }
+}
+
+// The same instruction inside a running main-thread turn, after a tool result: a long turn (a batch, subagents)
+// may never reach a message between turns before the app compacts on its own. Once per band.
+const wrapNoteInTurn = async ($: EngineInterface, s: State): Promise<{ text: string; band: number } | null> => {
+  if (!s.inTurn || s.compacting) return null
+  const { cfg } = await loadConfig($)
+  if (!cfg.reminder || !cfg.enabled) return null
+  const { tokens, window } = (await $.session.usage()).context
+  if (tokens === undefined) return null
+  const w = await windowsOf($, window)
+  const wband = wrapBandOf(tokens, w.hard, cfg)
+  if (wband < 0 || wband <= s.wrapBand) return null
   if (s.phase === 'wrapping' && (await $.clock.now()) - s.wrapStartedAt <= WRAP_TIMEOUT_MS) return null
   if (!(await sessionAllowed($, cfg))) return null
 
-  return { text: questionText(tokens, cfg), kind: 'question', tokens, band }
+  return { text: wrapUpText(tokens, w.hard, markerWords(cfg)), band: wband }
 }
 
 // One folder per project for the summaries, named after the project's folder (never "." or "..")
@@ -1681,7 +1972,18 @@ const doctorReport = async ($: EngineInterface): Promise<string> => {
     )
     const c = usage.context
     out.push(c.tokens !== undefined ? `Context: ${k(c.tokens)} of ${k(c.window)}` : `Context: no figure yet (window ${k(c.window)})`)
+    // Since 0.7.0: this session's own window and the hard one, where the wrap-up instruction and the hard cap start
+    const w = await windowsOf($, c.window).catch(() => null)
+    if (w !== null && w.hard > 0) {
+      out.push(
+        `Windows: own ${k(w.soft)}, hard ${k(w.hard)}; wrap-up instruction from ${k(cfg.wrap_up_share * w.hard)}, hard cap at ${k(cfg.hard_cap_share * w.hard)}` +
+          `${cfg.hard_cap_firm ? ' (firm)' : ''}`,
+      )
+    }
   }
+  const me = await read($, state)
+  out.push(`Session: ${me.isChild === true ? 'started by another session' : me.isChild === false ? 'not started by another session' : 'origin not known yet'}`)
+  if (me.pendingOwed) out.push(`Pending: a kept ${me.pendingTrigger} compaction, ${Math.round((now - me.pendingAt) / 60_000)} min old, ${me.pendingAttempts} runs so far`)
 
   // Warnings about how the mod meets the engine
   if (problem !== 'broken' && !cfg.enabled) warnings.push('enabled is false: only /compact-now compacts')
@@ -1733,7 +2035,17 @@ export const register: Register = on => {
     } catch {}
     // Timers die when the mod reloads: nothing can stay "scheduled" or "running"
     try {
-      await update($, state, s => ({ ...s, scheduled: false, scheduledTrigger: '', compacting: false, inTurn: false, idleAsking: false }))
+      await update($, state, s => ({
+        ...s,
+        scheduled: false,
+        scheduledTrigger: '',
+        scheduledUrgent: false,
+        scheduledIgnoreWork: false,
+        compacting: false,
+        compactUrgent: false,
+        inTurn: false,
+        idleAsking: false,
+      }))
       // A resume still owed gets its timer back
       const s = await read($, state)
       if (s.deferredWindow !== '' && s.deferredResetsAt > 0) await armResume($, s.deferredResetsAt)
@@ -1756,27 +2068,46 @@ export const register: Register = on => {
   on('prompt.submit', async ($, e, next) => {
     let s = null as State | null
     let cancelled = ''
+    let kept = false
     try {
       const now = await $.clock.now().catch(() => 0)
+      const { cfg } = await loadConfig($).catch(() => ({ cfg: DEFAULTS }))
+      // A person's message, or something else: another session, a background task's notification, a schedule, a plugin
+      const person = isPerson(e.origin.kind)
       await update($, state, x => {
-        const cancels = x.scheduled && !x.compacting && now - x.scheduledAt <= COMPACT_TIMEOUT_MS
+        const live = x.scheduled && !x.compacting && now - x.scheduledAt <= COMPACT_TIMEOUT_MS
+        // An urgent compaction is queued with no delay: only a person stops it
+        const cancels = live && (person || !x.scheduledUrgent)
+        // Since 0.7.0 a compaction that something other than a person stopped is kept, not dropped
+        // (not a retry: that one followed a person's message, and is tried once)
+        const keep = cancels && !person && cfg.keep_cancelled && x.scheduledTrigger !== 'retry' && x.pendingAttempts < PENDING_MAX_ATTEMPTS
         // A retry is tried once: a message that cancels the retry itself leaves nothing owed
-        const owes = cancels && x.scheduledTrigger !== 'retry'
+        const owes = cancels && !keep && x.scheduledTrigger !== 'retry'
+        // A person speaks: a kept compaction becomes an ordinary retry (it runs only after a short answer)
+        const toRetry = person && x.pendingOwed
         cancelled = cancels ? x.scheduledTrigger || 'task_done' : ''
+        kept = keep
         const ownIdle = e.origin.kind === 'plugin' && e.text.startsWith(IDLE_PREFIX)
-        s = {
+        const y: State = {
           ...x,
           gen: x.gen + 1,
+          lastMsgPerson: person,
+          // While the mod's /compact is queued: whether a person got in first
+          overtakeMsgSeen: x.compacting ? true : x.overtakeMsgSeen,
+          overtakenByPerson: x.compacting && person ? true : x.overtakenByPerson,
           // The mod's own idle question does not make it stale
           askGen: ownIdle ? x.gen + 1 : x.askGen,
           msgGen: ownIdle ? x.msgGen : x.msgGen + 1,
-          cancelNoteDelivered: owes ? false : x.cancelNoteDelivered,
+          cancelNoteDelivered: owes || toRetry ? false : x.cancelNoteDelivered,
           scheduled: cancels ? false : x.scheduled,
           scheduledTrigger: cancels ? '' : x.scheduledTrigger,
-          cancelOwed: x.cancelOwed || cancels,
-          retryOwed: x.retryOwed || owes,
-          retryAt: owes && !x.retryOwed ? now : x.retryAt,
+          scheduledUrgent: cancels ? false : x.scheduledUrgent,
+          scheduledIgnoreWork: cancels ? false : x.scheduledIgnoreWork,
+          cancelOwed: x.cancelOwed || (cancels && !keep) || toRetry,
+          retryOwed: x.retryOwed || owes || toRetry,
+          retryAt: (owes || toRetry) && !x.retryOwed ? now : x.retryAt,
         }
+        s = keep ? keepPending(y, cancelled, now) : toRetry ? clearPending(y) : y
 
         return s
       })
@@ -1789,6 +2120,7 @@ export const register: Register = on => {
         context_before: await tokensNow($),
         trigger: cancelled,
         origin: e.origin.kind,
+        ...(kept && { kept: true }),
       }).catch(() => false)
     }
     const note = s === null ? null : await noteForMessage($, e, s).catch(() => null)
@@ -1807,11 +2139,14 @@ export const register: Register = on => {
         await update($, state, x => ({
           ...x,
           remindedBand: Math.max(x.remindedBand, note.band),
+          wrapBand: Math.max(x.wrapBand, note.wrapBand),
           cancelOwed: note.kind === 'cancelled' ? false : x.cancelOwed,
           cancelNoteDelivered: note.kind === 'cancelled' ? true : x.cancelNoteDelivered,
+          pendingNoteOwed: note.kind === 'pending' ? false : x.pendingNoteOwed,
         }))
         const { cfg } = await loadConfig($)
         await debugLog($, cfg, { event: 'reminder', kind: note.kind, origin: e.origin.kind, tokens: note.tokens, band: note.band })
+        if (note.kind === 'wrap') await logEvent($, cfg, 'wrap_up', { reason: 'instruction beside a message', context_before: note.tokens, origin: e.origin.kind })
       }
     } catch {}
 
@@ -1827,7 +2162,8 @@ export const register: Register = on => {
         await update($, state, s => {
           // A new turn cancels a compaction still waiting out its delay (the /compact turn itself aside):
           // the model hears of it with the next message, and it is owed one retry
-          const cancels = s.scheduled && !s.compacting && !isCompact && now - s.scheduledAt <= COMPACT_TIMEOUT_MS
+          // An urgent one is queued with no delay and waits for this turn to end
+          const cancels = s.scheduled && !s.scheduledUrgent && !s.compacting && !isCompact && now - s.scheduledAt <= COMPACT_TIMEOUT_MS
           const owes = cancels && s.scheduledTrigger !== 'retry'
           cancelled = cancels ? s.scheduledTrigger || 'task_done' : ''
 
@@ -1844,6 +2180,8 @@ export const register: Register = on => {
             compactTurnId: isCompact ? e.turnId : s.compactTurnId,
             // Another turn got in before the queued /compact: the compaction it was queued for no longer applies
             compactOvertaken: s.compacting && !isCompact ? true : isCompact ? false : s.compactOvertaken,
+            // A turn that starts with no message the mod saw is taken as a person's, as before 0.7.0
+            overtakenByPerson: s.compacting && !isCompact && !s.overtakeMsgSeen ? true : s.overtakenByPerson,
             idleAsking: stillAsking,
             idleAsked: idleTurn || isCompact || stillAsking ? s.idleAsked : false,
             inTurn: true,
@@ -1889,14 +2227,26 @@ export const register: Register = on => {
 
   // Counts the main thread's tool calls in the running turn: a compaction a message cancelled is only retried
   // after a short turn. It never changes the call, and a failure here lets the call through untouched.
+  // Near the hard window it also puts the wrap-up instruction after the tool's result, once per band: in a long turn
+  // that is the only place the model can read it before the app compacts on its own.
   on('tool.call', async ($, e, next) => {
+    let note: { text: string; band: number } | null = null
     if (e.agentId === undefined) {
       try {
         await update($, state, s => (s.inTurn ? { ...s, turnToolCalls: s.turnToolCalls + 1 } : s))
+        note = await wrapNoteInTurn($, await read($, state))
       } catch {}
     }
+    const r = await next(e)
+    if (note === null || r.deny !== undefined) return r
+    try {
+      const band = note.band
+      await update($, state, x => ({ ...x, wrapBand: Math.max(x.wrapBand, band) }))
+      const { cfg } = await loadConfig($)
+      await logEvent($, cfg, 'wrap_up', { reason: 'instruction after a tool result', context_before: await tokensNow($) })
+    } catch {}
 
-    return next(e)
+    return { ...r, context: [...(r.context ?? []), note.text] }
   }).catch(($, e, next) => next(e))
 
   // Every compaction of the main conversation, whoever started it. For the mod's own /compact it keeps the
@@ -1907,27 +2257,43 @@ export const register: Register = on => {
     // (no compaction, no "compacted" line, no ledger charge) and it is owed a retry, under the same rules
     if (e.agentId === undefined && e.trigger !== 'precompute') {
       const s = await read($, state)
-      if (s.compacting && s.compactOvertaken) {
+      const { cfg } = await loadConfig($)
+      // An urgent /compact still runs after a turn that got in first, if that turn was not a person's and stayed short:
+      // that is the quiet moment it was waiting for
+      const goAhead = s.compactUrgent && !s.overtakenByPerson && s.overtakeToolCalls <= cfg.pending_max_tool_calls
+      if (s.compacting && s.compactOvertaken && goAhead) {
+        await debugLog($, cfg, { event: 'compact', result: 'overtaken, going ahead', tool_calls: s.overtakeToolCalls })
+      }
+      if (s.compacting && s.compactOvertaken && !goAhead) {
         const now = await $.clock.now()
-        await update($, state, x => ({
-          ...x,
-          compacting: false,
-          scheduled: false,
-          scheduledTrigger: '',
-          compactOvertaken: false,
-          cancelOwed: true,
-          cancelNoteDelivered: false,
-          retryOwed: x.compactTrigger !== 'retry',
-          retryAt: now,
-        }))
-        const { cfg } = await loadConfig($)
+        // Not a person's turn: the compaction is kept pending; a person's: the old retry
+        const keep = !s.overtakenByPerson && cfg.keep_cancelled && s.compactTrigger !== 'retry' && s.pendingAttempts < PENDING_MAX_ATTEMPTS
+        await update($, state, x => {
+          const y = {
+            ...x,
+            compacting: false,
+            compactUrgent: false,
+            scheduled: false,
+            scheduledUrgent: false,
+            scheduledIgnoreWork: false,
+            scheduledTrigger: '',
+            compactOvertaken: false,
+            cancelOwed: true,
+            cancelNoteDelivered: false,
+            retryOwed: x.compactTrigger !== 'retry',
+            retryAt: now,
+          }
+
+          return keep ? keepPending(y, x.compactTrigger, now) : y
+        })
         await logEvent($, cfg, 'cancelled', {
           reason: 'overtaken',
           context_before: s.compactBefore,
           trigger: s.compactTrigger,
           compaction_id: s.compactionId,
+          ...(keep && { kept: true }),
         })
-        $.ui.toast('Compaction skipped: a message came in first')
+        $.ui.toast(keep ? 'Compaction postponed: a message came in first' : 'Compaction skipped: a message came in first')
 
         return { skip: 'a message came in first' }
       }
@@ -1948,9 +2314,11 @@ export const register: Register = on => {
       const id = newCompactionId(now)
       await update($, state, x => ({
         ...x,
-        // A compaction happened: one the mod has scheduled is no longer wanted, nor any retry owed
+        // A compaction happened: one the mod has scheduled is no longer wanted, nor any retry owed or kept
+        ...clearPending(x),
         justCompacted: true,
         retryOwed: false,
+        wrapBand: -1,
         lastTurnClosed: false,
         afterOwed: after === null ? id : x.afterOwed,
         afterOwedBefore: after === null ? (before ?? Number.MAX_SAFE_INTEGER) : x.afterOwedBefore,
@@ -2050,7 +2418,16 @@ export const register: Register = on => {
     // First and on its own: the turn that started is over (only that one: another turn's end changes nothing)
     if (e.agentId === undefined) {
       try {
-        await update($, state, x => (x.turnId === e.turnId ? { ...x, inTurn: false } : x))
+        await update($, state, x =>
+          x.turnId === e.turnId
+            ? {
+                ...x,
+                inTurn: false,
+                // A turn that got in while the mod's /compact was queued: its tool calls count against running it
+                overtakeToolCalls: x.compacting && e.turnId !== x.compactTurnId ? x.overtakeToolCalls + x.turnToolCalls : x.overtakeToolCalls,
+              }
+            : x,
+        )
       } catch (err) {
         await logError($, 'turn.complete', err)
       }
@@ -2088,7 +2465,7 @@ export const register: Register = on => {
         // The /compact request itself is not one of them.
         if (!prev.compacting && e.turnId !== prev.compactTurnId) {
           const cold = prev.lastCallAt !== null && now - prev.lastCallAt > cacheTtlOf(cfg, prev.fiveHour)
-          await recordRequest($, model, cold).catch(err => logError($, 'savings', err))
+          await recordRequest($, model, cold, prev.turnToolCalls + 1).catch(err => logError($, 'savings', err))
         }
       }
       // A compaction logged without its "after" figure: this turn's figure, if it has dropped

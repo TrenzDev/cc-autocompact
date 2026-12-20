@@ -12,6 +12,7 @@ import {
   pace,
   POLICY_DEFAULTS,
   type PolicyInput,
+  sessionWindowFor,
 } from './policy'
 
 const H = 3_600_000
@@ -190,4 +191,33 @@ test('pacing targets are an allow-list; a Slack ping from the owner is a person'
 
 test('prices: provider-prefixed model ids are recognised', () => {
   expect(economics(400_000, 'us.anthropic.claude-sonnet-5-5', POLICY_DEFAULTS).cost).toBeLessThan(economics(400_000, 'claude-opus-5-5', POLICY_DEFAULTS).cost)
+})
+
+test('0.7 sessionWindowFor: the longest matching title word wins, accents and case aside; none matches: the base', () => {
+  const map = { Docs: 400_000, 'Docs Long': 900_000, Café: 300_000 }
+  expect(sessionWindowFor('Project · Docs Long', map, 500_000)).toBe(900_000)
+  expect(sessionWindowFor('project · docs', map, 500_000)).toBe(400_000)
+  expect(sessionWindowFor('Cafe notes', map, 500_000)).toBe(300_000)
+  expect(sessionWindowFor('Other', map, 500_000)).toBe(500_000)
+  expect(sessionWindowFor(null, map, 500_000)).toBe(500_000)
+})
+
+test('0.7 decide: the shorter idle wait over a session\'s own window applies only when the mod set one under the app\'s', () => {
+  const base = {
+    now: 10 * 60_000 + 1_000_000,
+    contextTokens: 600_000,
+    windowTokens: 500_000,
+    lastCallAt: 1_000_000,
+    taskClosed: true,
+    turnRunning: false,
+    justCompacted: false,
+    cacheTtlMs: 60 * 60_000,
+    fiveHour: null,
+    sevenDay: null,
+    trigger: 'idle' as const,
+  }
+  // 10 min idle, own window 500k under the app's 1M: the 10-minute wait is over
+  expect(decide({ ...base, hardWindowTokens: 1_000_000 }, POLICY_DEFAULTS).reason).not.toBe('not idle long enough')
+  // No own window: the usual 45 minutes
+  expect(decide(base, POLICY_DEFAULTS).reason).toBe('not idle long enough')
 })

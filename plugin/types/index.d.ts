@@ -98,6 +98,34 @@ export type State = {
   afterOwedApp: boolean
   // already said once that the shared compactions.jsonl is past 2 MiB and no longer written
   sharedLogWarned: boolean
+  // since 0.7.0. A compaction stopped by something that was not a person (another session's message, a background
+  // task's notification, background work still running) is kept pending instead of dropped: it runs at the end of
+  // a later main-thread turn that stays short, unless a person speaks first. pendingAt is when it was first kept,
+  // pendingTrigger what it was for, pendingAttempts how many times it was scheduled again.
+  pendingOwed: boolean
+  pendingAt: number
+  pendingTrigger: string
+  pendingAttempts: number
+  // the model has not been told yet that its compaction is pending (it goes with the next message)
+  pendingNoteOwed: boolean
+  // the compaction waiting out its delay is urgent (no delay; a message that is not a person's does not stop it)
+  // and/or may go ahead with background work running
+  scheduledUrgent: boolean
+  scheduledIgnoreWork: boolean
+  // the queued /compact is urgent: a turn that got in first does not skip it, if that turn was not a person's and short
+  compactUrgent: boolean
+  // a person's message (or a turn that started with no message the mod saw) got in while the mod's /compact was
+  // queued; overtakeMsgSeen: a message came in while it was queued
+  overtakenByPerson: boolean
+  overtakeMsgSeen: boolean
+  // tool calls made by the turns that got in while the mod's /compact was queued
+  overtakeToolCalls: number
+  // whether the last message was a person's (a turn that starts on its own is taken as a person's, as before 0.7.0)
+  lastMsgPerson: boolean
+  // the wrap-up instruction near the hard window: the last band it went out in (-1 = none)
+  wrapBand: number
+  // the desktop app started this session from another session (its metadata names spawnedFrom); null = not known
+  isChild: boolean | null
 }
 
 // config.json. Every key is optional: a missing file or key takes the default (see the README).
@@ -157,6 +185,30 @@ export type Config = {
   seven_day_hold_pct: number
   // USD per point of usage, for the weekly line (null = no points)
   usd_per_point: number | null
+  /** Sessions (title words, like `sessions`) that keep the engine's full window: thresholds scale with it */
+  full_window_sessions: string[]
+  /** The window the token thresholds are tuned for; a larger window scales them up */
+  base_window_tokens: number
+  /** Target window per session (a word of the title -> tokens). The rest use base_window_tokens. The app's own limit is autoCompactWindow in settings.json */
+  session_windows: Record<string, number>
+  /** Past its own window, a session is asked after this many idle minutes (never mid-task) */
+  over_window_idle_minutes: number
+  /** The reminder's threshold is at most this share of the session's window (0.1 to 0.9) */
+  reminder_window_share: number
+  /** The window of a session the desktop app started from another session, when no session_windows key matches (null = none) */
+  child_window_tokens: number | null
+  /** From this share of the hard window, a firm instruction to wrap up at the next natural cut, also inside a running turn (0.3 to 1) */
+  wrap_up_share: number
+  /** At hard_cap_share: compact at once at the turn end, with background work running and whatever message that is not a person's comes in */
+  hard_cap_firm: boolean
+  /** Keep a compaction that something other than a person stopped, and run it after a later short turn */
+  keep_cancelled: boolean
+  /** A kept compaction runs only after a turn with at most this many tool calls (0 to 100) */
+  pending_max_tool_calls: number
+  /** A kept compaction is dropped after this many minutes (5 to 1440) */
+  pending_minutes: number
+  /** 'wait': a closed task waits while a subagent runs (as before); 'compact': it compacts anyway */
+  background_work: 'wait' | 'compact'
 }
 
 declare module 'claude-code' {

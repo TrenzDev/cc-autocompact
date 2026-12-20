@@ -20,6 +20,10 @@ export type PolicyInput = {
   contextTokens: number | null
   // the context window (0: unknown, taken as 1M)
   windowTokens: number
+  // the window the app really compacts at (autoCompactWindow in settings.json, or the engine's), when it is
+  // larger than windowTokens: windowTokens is then this session's own threshold, set by the mod
+  // (session_windows). Only the nearly-full cap looks at this one. Missing: the same as windowTokens.
+  hardWindowTokens?: number
   // when the last main-thread request finished (ms), null if none yet
   lastCallAt: number | null
   // the model wrote the close marker at the end of its last answer: the task is closed and saved
@@ -75,6 +79,9 @@ export type PolicyParams = {
   hard_cap_share: number
   // compact while idle: after this long without a request, with the cache still alive
   idle_ms: number
+  // the same, once the context is past this session's own window: the session is over its target, so the
+  // wait is shorter (still only a closed task, or one question to the model, never mid-task)
+  over_window_idle_ms: number
   // 'closed': only if the last answer closed the task; 'ask': if not closed, ask the model whether it
   // can wrap up (it decides; it compacts only on the marker); 'any': compact mid-task without asking
   // (not recommended); 'off'
@@ -95,6 +102,7 @@ export const POLICY_DEFAULTS: PolicyParams = {
   summary_tokens: 33_000,
   hard_cap_share: 0.85,
   idle_ms: 45 * 60_000,
+  over_window_idle_ms: 10 * 60_000,
   idle_mode: 'ask',
   idle_any_min_tokens: 300_000,
   ttl_margin_ms: 5 * 60_000,
@@ -175,6 +183,10 @@ export function decide(inp: PolicyInput, p: PolicyParams = POLICY_DEFAULTS): Dec
     return inp.taskClosed ? { action: 'wait', reason: 'a turn is running', recheckInMs: 60_000 } : { action: 'none', reason: 'a turn is running' }
   }
   const window = inp.windowTokens > 0 ? inp.windowTokens : 1_000_000
+  // the nearly-full cap works on the window the app enforces; the session's own window only sets the target
+  const hardWindow = typeof inp.hardWindowTokens === 'number' && inp.hardWindowTokens > window ? inp.hardWindowTokens : window
+  // Over its own window: only when the mod set one below the app's (session_windows)
+  const over = typeof inp.hardWindowTokens === 'number' && inp.hardWindowTokens > window && ctx >= window
   // what this session really drops to after compacting, once known (never assume it drops lower)
   const after = typeof inp.lastCompactAfter === 'number' && inp.lastCompactAfter > 0 ? inp.lastCompactAfter : null
   const pp = after !== null && after > p.post_compact_tokens ? { ...p, post_compact_tokens: after } : p
@@ -191,19 +203,21 @@ export function decide(inp: PolicyInput, p: PolicyParams = POLICY_DEFAULTS): Dec
   }
   // the hard cap only fires if compacting would really free room: never right after a compaction that
   // left the context still near the cap (that would compact after every turn)
-  const capStep = Math.max(50_000, 0.05 * window)
-  const atCap = ctx >= p.hard_cap_share * window && (after === null || ctx >= after + capStep)
+  const capStep = Math.max(50_000, 0.05 * hardWindow)
+  const atCap = ctx >= p.hard_cap_share * hardWindow && (after === null || ctx >= after + capStep)
   // background work could be lost: wait. Only a turn end with the window nearly full may go ahead.
   if (inp.workRunning === true && (inp.trigger === 'idle' || !atCap)) {
     return { action: 'wait', reason: 'background work still running', recheckInMs: 5 * 60_000, ...figures }
   }
 
   if (inp.trigger === 'turn_end') {
-    if (atCap) return { action: 'compact', reason: `window nearly full (${k(ctx)} of ${k(window)})`, ...figures }
-    if (ctx >= p.hard_cap_share * window && !inp.taskClosed) {
+    if (atCap) return { action: 'compact', reason: `window nearly full (${k(ctx)} of ${k(hardWindow)})`, ...figures }
+    if (ctx >= p.hard_cap_share * hardWindow && !inp.taskClosed) {
       return { action: 'none', reason: `near the cap but the last compaction only got to ${k(after ?? 0)}`, ...figures }
     }
-    if (!inp.taskClosed) return { action: 'none', reason: 'task not closed', ...figures }
+    if (!inp.taskClosed) {
+      return { action: 'none', reason: over ? `over its window (${k(ctx)} of ${k(window)}), task not closed: never mid-task` : 'task not closed', ...figures }
+    }
     if (ctx < p.min_context_tokens) return { action: 'none', reason: `under the floor (${k(ctx)} < ${k(p.min_context_tokens)})`, ...figures }
     if (e.saving < p.margin * e.cost) {
       return { action: 'none', reason: `does not pay at ${k(ctx)} (saves ${usd(e.saving)}, costs ${usd(e.cost)})`, ...figures }
@@ -214,7 +228,8 @@ export function decide(inp: PolicyInput, p: PolicyParams = POLICY_DEFAULTS): Dec
 
   // idle (off and cold cache already handled above)
   const idleFor = inp.lastCallAt === null ? 0 : inp.now - inp.lastCallAt
-  if (idleFor < p.idle_ms) return { action: 'wait', reason: 'not idle long enough', recheckInMs: p.idle_ms - idleFor, ...figures }
+  const idleMs = over ? Math.min(p.idle_ms, p.over_window_idle_ms) : p.idle_ms
+  if (idleFor < idleMs) return { action: 'wait', reason: 'not idle long enough', recheckInMs: idleMs - idleFor, ...figures }
   if (ctx < p.min_context_tokens) return { action: 'none', reason: `under the floor (${k(ctx)})`, ...figures }
   if (inp.taskClosed) {
     if (e.saving < p.margin * e.cost) return { action: 'none', reason: `idle, does not pay at ${k(ctx)}`, ...figures }
@@ -302,13 +317,33 @@ export function ledgerOnCompaction(l: Ledger, before: number, after: number, mod
   return { ...l, removed: Math.max(0, before - after), model: model ?? null, spent: l.spent + e.cost, compactions: l.compactions + 1 }
 }
 
-export function ledgerOnRequest(l: Ledger, model: string | undefined, cold: boolean): Ledger {
+// n: the requests of the turn (one per tool call plus the answer); only the first can be cold
+export function ledgerOnRequest(l: Ledger, model: string | undefined, cold: boolean, n = 1): Ledger {
   if (l.removed <= 0) return l
   const pr = priceOf(model ?? l.model ?? undefined)
-  const add = cold ? (l.removed * (pr.write1h - pr.read)) / 1e6 + (l.removed * pr.read) / 1e6 : (l.removed * pr.read) / 1e6
+  const calls = Math.max(1, Math.floor(n))
+  const add = (calls * l.removed * pr.read + (cold ? l.removed * (pr.write1h - pr.read) : 0)) / 1e6
 
   return { ...l, saved: l.saved + add }
 }
 
 const round2 = (x: number) => Math.round(x * 100) / 100
 const usd = (x: number) => `$${x.toFixed(2)}`
+
+// ------------------------------------------------------------------------------------------------
+// Windows per session. The app compacts every session of a model at the same autoCompactWindow, so the
+// mod keeps its own target per session (session_windows: a word of the title -> tokens). Pure, so it can
+// be tested on its own.
+// ------------------------------------------------------------------------------------------------
+const fold = (s: string) => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+
+// The target window of the session with this title: the longest matching key wins; none matches: the base
+export function sessionWindowFor(title: string | null, sessionWindows: Record<string, number>, base: number): number {
+  if (title === null) return base
+  const t = fold(title)
+  const key = Object.keys(sessionWindows)
+    .filter(n => n.trim() !== '' && t.includes(fold(n)))
+    .sort((a, b) => b.length - a.length)[0]
+
+  return key === undefined ? base : sessionWindows[key]
+}
