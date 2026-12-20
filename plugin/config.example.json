@@ -32,5 +32,17 @@
   "reinject_handoff": true,
   "handoff_max_chars": 12000,
   "log_file": "",
-  "app_sessions_dir": ""
+  "app_sessions_dir": "",
+  "session_windows": {},
+  "base_window_tokens": 500000,
+  "full_window_sessions": [],
+  "child_window_tokens": null,
+  "over_window_idle_minutes": 10,
+  "reminder_window_share": 0.4,
+  "wrap_up_share": 0.85,
+  "hard_cap_firm": false,
+  "keep_cancelled": true,
+  "pending_max_tool_calls": 10,
+  "pending_minutes": 60,
+  "background_work": "wait"
 }

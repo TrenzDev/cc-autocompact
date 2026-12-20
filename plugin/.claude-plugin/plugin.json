@@ -1,6 +1,6 @@
 {
   "name": "cc-autocompact",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Auto-compact when the task ends, not when the context window is full. The model ends a task with 'Ready to compact.' and the plugin runs /compact, saves the summary and puts the handoff back. From 200k it asks the model whether the task is closed. Adds /compact-now and /cc-doctor.",
   "types": "./types/index.d.ts",
   "author": { "name": "Mario TM" },

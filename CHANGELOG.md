@@ -2,6 +2,32 @@
 
 Every notable change goes here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.7.0] - 2026-12-20
+
+For sessions that start other sessions, and the ones they start. Notes with the evidence: [docs/NOTES_0.7.0.md](docs/NOTES_0.7.0.md).
+
+### Fixed
+
+- **A compaction the model asked for was lost to traffic.** A message from another session, a subagent's hand-back or a subagent still running stopped it, and nothing brought it back: a busy main session wrote the marker again and again and never compacted. It is now kept (`keep_cancelled`, on) and runs, with no delay, at the end of the next turn that stays short (`pending_max_tool_calls`, 10) once no subagent is running. A person's message turns it back into the 0.6.0 retry; a long turn, an hour (`pending_minutes`), 5 runs or any compaction drop it. It only finishes a compaction already decided.
+- **A queued `/compact` overtaken by a turn** is no longer always skipped: if it was queued with no delay and the turn that got in first was another session's and short, it runs right after it.
+- **The question told the model never to compact on a message from another session.** With constant traffic that meant never. It now says: do what it asks, reply to whoever waits, and wrap up in the same turn if nothing is left half-done.
+- `debug.jsonl` lines carry the session id: with several sessions in one folder, their lines looked like one session's (two "handoff re-injected" lines in the same second were two sessions).
+
+### Added
+
+- **A firm instruction near the end of the window** (`wrap_up_share`, by default the same as `hard_cap_share`): no longer a question, beside any message but a plugin's and, inside a long turn, after a tool result, once every 3% of the window. Text only; it compacts nothing.
+- **`hard_cap_firm`** (off): at `hard_cap_share` the turn end compacts at once, even with a subagent running or a message from another session on its way. Off by default because it compacts where 0.6.0 stopped.
+- **`background_work`** (`"wait"`): `"compact"` lets a closed task compact with subagents still running.
+- **Own windows per session:** `session_windows` (a word of the title to a window), `base_window_tokens`, `full_window_sessions`, `over_window_idle_minutes`, and `child_window_tokens` for every session the desktop app started from another one (read from `spawnedFrom` in its metadata). The hard window is the app's: `autoCompactWindow` for the model in `settings.json` if set, else the engine's.
+- `reminder_window_share` (0.4, as before): the question's share of the session's window.
+- `/cc-doctor` shows the own and hard windows, where the instruction and the hard cap start, whether another session started this one, and a kept compaction.
+- New log events and fields: `wrap_up`; `cancelled` with `kept: true`; `retry` with `pending: scheduled` and `pending dropped: …`; `scheduled` with `urgent: true` and `delay_ms: 0`.
+- 18 tests (185 in all), modelled on a real day's log: a parent kept waking by reports and hand-backs, and children in long turns near a 1M window.
+
+### Not changed
+
+- Without the new keys, nothing compacts at a size where 0.6.0 would not have. The kept compaction only completes one the marker, the idle question or the hard cap already decided.
+
 ## [0.6.0] - 2026-11-05
 
 ### Install and docs

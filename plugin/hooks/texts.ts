@@ -65,3 +65,19 @@ export const weeklyLine = (o: {
     '. List prices, an estimate.'
   )
 }
+
+// A compaction that something other than a person stopped (another session's message, a background task's
+// notification, background work still running) is kept, not dropped. Said once, beside the next message.
+export const pendingText = (tokens: number, maxToolCalls: number) =>
+  `[cc-autocompact] Your compaction has not run yet (context is at ${k(tokens)}): something that was not the user came in first, or background work was still running. ` +
+  `It is kept: the plugin runs it by itself when one of your turns ends short (${maxToolCalls} tool calls or fewer) and no subagent is still running, unless the user writes first. ` +
+  'Answer this as usual. Do not repeat the wrap-up or the marker for it. If what comes now is new, long work, just do it: the kept compaction is then dropped.'
+
+// Near the hard window: no longer a question. Fixed text plus the two figures; it goes beside a message and, inside
+// a running turn, after a tool result. It instructs; it compacts nothing.
+export const wrapUpText = (tokens: number, window: number, markerLine: string) =>
+  `[cc-autocompact] Context is at ${k(tokens)} of the ${k(window)} window. Close to the end of the window Claude Code compacts this session by itself, in the middle of whatever is running, and keeps only a generic summary. ` +
+  'This is an instruction, not a question: wrap up at the next natural cut.\n' +
+  'Finish the step you are on, but do not start new long steps or new subagents. Reply to any session that is waiting on you. ' +
+  `Then wrap up (the wrap-up skill, unless your instructions name another): what is done, what is still running and the exact next step, and end your turn with ${markerLine}.\n` +
+  'The plugin compacts when your turn ends (or as soon as running subagents are done) and puts the handoff back, so the work goes on from there. If a step truly cannot be cut, finish it and wrap up right after.'

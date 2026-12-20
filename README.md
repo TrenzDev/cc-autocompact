@@ -13,7 +13,7 @@
 <p align="center">
   <a href="https://github.com/TrenzDev/cc-autocompact/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/TrenzDev/cc-autocompact?style=flat-square&color=102A43&label=release"></a>
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-102A43?style=flat-square"></a>
-  <a href="docs/ARCHITECTURE.md#tests"><img alt="167 tests passing" src="https://img.shields.io/badge/tests-167%20passing-2E7D5B?style=flat-square"></a>
+  <a href="docs/ARCHITECTURE.md#tests"><img alt="185 tests passing" src="https://img.shields.io/badge/tests-185%20passing-2E7D5B?style=flat-square"></a>
   <a href="SECURITY.md"><img alt="No network, no telemetry" src="https://img.shields.io/badge/network-none-2E7D5B?style=flat-square"></a>
   <a href="#install"><img alt="Tested on Claude Code 2.1.317" src="https://img.shields.io/badge/tested%20on-Claude%20Code%202.1.317-B8157A?style=flat-square"></a>
 </p>
@@ -148,14 +148,36 @@ The marks are for a window of a million tokens. In a smaller window the question
 A rule in `CLAUDE.md` depends on the model remembering it. In my sessions it didn't: the first six compactions all came from someone asking, with 500k to 880k of context on board. So when a message comes in between turns on the main thread, and the context has crossed a new band, the model gets this next to the message:
 
 > [cc-autocompact] Context is at 512k. This is a question, not an order: is the task closed, and does what comes next not need this context?
-> If yes: answer this message if it is short; if it asks for something long and comes from the user, leave it as the next step and say you will need a nudge after compacting. If it comes from another session, don't compact yet: that session doesn't see your reply and nobody would give you the nudge, so do what it asks and wrap up when that is done. If another session is waiting for a reply, send it before you wrap up. Wrap up (the wrap-up skill, unless your instructions name another) and end with the exact line "Ready to compact.".
+> If yes: answer this message if it is short; if it asks for something long and comes from the user, leave it as the next step and say you will need a nudge after compacting. If it comes from another session or a background task: do what it asks and reply to whoever waits for an answer; if after that nothing of yours is left half-done, wrap up in the same turn. If another session is waiting for a reply, send it before you wrap up. Wrap up (the wrap-up skill, unless your instructions name another) and end with the exact line "Ready to compact.".
 > If no (a task in progress, a long document, a batch, the user iterating), or you aren't sure: carry on and don't mention this. Using the whole context window is fine when the task needs it.
 
 It stays quiet while a turn is running, and for background tasks, commands and subagents. It starts over after any compaction. Each question is about 150 tokens, with at most nine between 200k and a million. `"reminder": false` turns it off.
 
-A message can also arrive during the 1.5 seconds before a compaction and cancel it. The model is told so, once, and the mod tries once more if the next turn is a short answer. The reasoning is in [D19](docs/DECISIONS.md#d19-size-may-ask-it-never-decides).
+A message can also arrive during the 1.5 seconds before a compaction and cancel it. If it is yours, the model is told so, once, and the mod tries once more if the next turn is a short answer. If it is not a person's (another session, a background task), the compaction is kept and runs after the next short turn: see [Parent and child sessions](#parent-and-child-sessions). The reasoning is in [D19](docs/DECISIONS.md#d19-size-may-ask-it-never-decides).
 
 </details>
+
+## Parent and child sessions
+
+If you run one session that starts others (the desktop app's `start_session`, or any setup where sessions message each other), the main session is woken all day by things that are not you: a child's report, a subagent handing back, a scheduled reminder. Before 0.7.0 each of those could drop a compaction the model had asked for, and a child in a long turn could fill its window until the app compacted it blind. Since 0.7.0:
+
+- **A compaction is not lost to traffic.** If something that is not a person stops it (a message from another session, a task notification, a subagent still running), it is kept. It runs, with no delay, at the end of the next turn that stays short (`pending_max_tool_calls`, 10) once no subagent is running. A message from you turns it back into the old behaviour; new long work, or an hour (`pending_minutes`), drops it.
+- **Near the end of the window the question becomes an instruction.** From `wrap_up_share` of the window (by default the same 85% as the hard cap) the model is told to wrap up at the next natural cut, beside any message and, inside a long turn, after a tool result, once every 3% of the window.
+- **The last resort can be made firm.** With `"hard_cap_firm": true`, the turn end at `hard_cap_share` compacts at once, even with subagents running or a message from another session on its way. Off by default, because it compacts in cases 0.6.0 did not.
+- **Children are recognised.** In the desktop app, a session started by another one says so in its metadata; `child_window_tokens` gives all of them their own window, and `session_windows` gives one by a word of its title.
+
+For a coordinator on a 1M window with children on 500k to 600k:
+
+```json
+{
+  "session_windows": { "Coordinator": 1000000, "Web": 600000 },
+  "child_window_tokens": 500000,
+  "wrap_up_share": 0.75,
+  "hard_cap_firm": true
+}
+```
+
+A main session that almost always has a subagent running can also set `"background_work": "compact"`, so a closed task compacts without waiting for them. A subagent's result comes back as a message when it finishes, but I have not verified that a compaction in between never loses one, so it stays opt-in. The details are in [docs/CONFIGURATION.md](docs/CONFIGURATION.md#parent-and-child-sessions).
 
 ## What I measured
 
@@ -321,7 +343,7 @@ Your saved summaries stay in `~/.claude/compaction-summaries` and the log in `~/
 | Piece | Where | What it does |
 | --- | --- | --- |
 | The plugin | [`plugin/`](plugin/) | One mod plus one skill. |
-| Tests | [`plugin/hooks/`](plugin/hooks/) | 167 tests against the real engine: `claude plugin test plugin` and `claude plugin validate plugin`. The desktop app's `claude.exe` works too. |
+| Tests | [`plugin/hooks/`](plugin/hooks/) | 185 tests against the real engine: `claude plugin test plugin` and `claude plugin validate plugin`. The desktop app's `claude.exe` works too. |
 | Security | [`SECURITY.md`](SECURITY.md) | What it reads and writes, the threat model, and how to report a problem privately. |
 | Tools | [`tools/`](tools/) | `measure_context.py` measures your usage; `simulate.py` replays usage traces to price what-if policies. |
 | Images | [`assets/`](assets/) | The drawings in this README: `python assets/make_assets.py --png`. |

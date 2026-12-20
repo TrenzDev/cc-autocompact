@@ -8,7 +8,7 @@
     {
       "name": "cc-autocompact",
       "source": "./plugin",
-      "version": "0.6.0",
+      "version": "0.7.0",
       "category": "productivity",
       "tags": ["compact", "context", "token-usage", "handoff"],
       "homepage": "https://github.com/TrenzDev/cc-autocompact",
